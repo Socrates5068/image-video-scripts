@@ -1,23 +1,30 @@
 <#
 .SYNOPSIS
-    Convierte videos a H.265 (HEVC) usando la GPU NVIDIA (NVENC + decodificación CUDA).
+    Convierte videos a H.265 (HEVC) con el codificador por software x265 (CPU).
 
 .DESCRIPTION
-    - Video: hevc_nvenc, VBR. Por defecto copia el bitrate del original.
+    - Video: libx265. Por defecto usa calidad constante (CRF 24): el codificador gasta
+      solo los bits que necesita cada escena, así que el tamaño final depende del contenido.
+    - Con -VideoKbps se usa un bitrate fijo, codificado en 2 pasadas (más preciso que una).
     - Audio: Opus estéreo. Por defecto copia el bitrate del original (máx. 510 kbps).
-    - Con -VideoKbps / -AudioKbps se fija un bitrate para todos los archivos.
     - Conserva metadatos (fecha de grabación, GPS, etc.) y las fechas del archivo original.
-    - Por defecto BORRA el original, pero solo si la conversión terminó bien y la duración coincide.
+    - Por defecto BORRA el original, pero solo si la conversión terminó bien, la duración
+      coincide y el archivo nuevo es más chico que el original.
 
 .EXAMPLE
-    .\super_compress_to_H265.ps1                                  # copia bitrates del original
-    .\super_compress_to_H265.ps1 -VideoKbps 1300 -AudioKbps 96
-    .\super_compress_to_H265.ps1 -KeepOriginal
-    .\super_compress_to_H265.ps1 -Path "D:\Videos" -Preset p7
+    .\super_compress_to_H265.ps1                                  # CRF 24, preset slow
+    .\super_compress_to_H265.ps1 -Crf 26                          # más compresión, algo menos de calidad
+    .\super_compress_to_H265.ps1 -VideoKbps 1300 -AudioKbps 96    # bitrate fijo en 2 pasadas
+    .\super_compress_to_H265.ps1 -Preset veryslow -TenBit
+    .\super_compress_to_H265.ps1 -KeepOriginal -Path "D:\Videos"
 #>
 [CmdletBinding()]
 param(
-    # Si no se indica, se usa el bitrate de video del original
+    # Calidad constante: menor = mejor calidad y más peso. Para 1080p, 22-26 es lo habitual.
+    [ValidateRange(0, 51)]
+    [int]$Crf = 24,
+
+    # Si se indica, se ignora -Crf y se codifica a este bitrate en 2 pasadas
     [ValidateRange(100, 100000)]
     [int]$VideoKbps,
 
@@ -28,9 +35,13 @@ param(
     # Si se indica, NO se borran los originales
     [switch]$KeepOriginal,
 
-    # p1 = más rápido / peor calidad ... p7 = más lento / mejor calidad
-    [ValidateSet('p1', 'p2', 'p3', 'p4', 'p5', 'p6', 'p7')]
-    [string]$Preset = 'p5',
+    # ultrafast = más rápido / archivo más grande ... veryslow = más lento / archivo más chico
+    [ValidateSet('ultrafast', 'superfast', 'veryfast', 'faster', 'fast', 'medium', 'slow', 'slower', 'veryslow')]
+    [string]$Preset = 'slow',
+
+    # Codifica en 10 bits (Main10): algo más de compresión y menos bandas en degradados.
+    # Algunos televisores o teléfonos viejos no lo reproducen.
+    [switch]$TenBit,
 
     [string]$Path = '.',
 
@@ -48,9 +59,10 @@ foreach ($tool in 'ffmpeg', 'ffprobe') {
 $fixedVideo = $PSBoundParameters.ContainsKey('VideoKbps')
 $fixedAudio = $PSBoundParameters.ContainsKey('AudioKbps')
 
-$vTxt = if ($fixedVideo) { "$VideoKbps kbps" } else { "igual al original" }
+$vTxt = if ($fixedVideo) { "$VideoKbps kbps (2 pasadas)" } else { "CRF $Crf" }
 $aTxt = if ($fixedAudio) { "$AudioKbps kbps" } else { "igual al original" }
-Write-Host "Video: HEVC NVENC $vTxt | Audio: Opus $aTxt | Preset: $Preset" -ForegroundColor Yellow
+$bTxt = if ($TenBit) { '10 bits' } else { '8 bits' }
+Write-Host "Video: x265 (CPU) $vTxt, $bTxt | Audio: Opus $aTxt | Preset: $Preset" -ForegroundColor Yellow
 if ($KeepOriginal) {
     Write-Host "Los originales se CONSERVARÁN." -ForegroundColor Yellow
 } else {
@@ -67,68 +79,60 @@ function Get-VideoDuration([string]$File) {
     return $null
 }
 
-function Get-ProbeNumber([string]$File, [string[]]$ProbeArgs) {
-    $out = & ffprobe -v error @ProbeArgs -of default=noprint_wrappers=1:nokey=1 $File 2>$null |
-        Select-Object -First 1
+# Devuelve el bitrate de audio (kbps) de la primera pista del original, o $null
+function Get-SourceAudioKbps([string]$File) {
+    $out = & ffprobe -v error -select_streams a:0 -show_entries stream=bit_rate `
+        -of default=noprint_wrappers=1:nokey=1 $File 2>$null | Select-Object -First 1
     $n = 0.0
     if ([double]::TryParse("$out", [Globalization.NumberStyles]::Float,
-            [Globalization.CultureInfo]::InvariantCulture, [ref]$n) -and $n -gt 0) { return $n }
+            [Globalization.CultureInfo]::InvariantCulture, [ref]$n) -and $n -gt 0) {
+        return [int][Math]::Round($n / 1000)
+    }
     return $null
 }
 
-# Devuelve el bitrate (kbps) de video y audio del original
-function Get-SourceBitrates([System.IO.FileInfo]$File) {
-    $p = $File.FullName
-    $v = Get-ProbeNumber $p @('-select_streams', 'v:0', '-show_entries', 'stream=bit_rate')
-    $a = Get-ProbeNumber $p @('-select_streams', 'a:0', '-show_entries', 'stream=bit_rate')
+# Si VKbps es 0 se codifica con CRF; si no, a ese bitrate en 2 pasadas
+function Invoke-Encode([string]$InFile, [string]$OutFile, [int]$VKbps, [int]$AKbps) {
+    $pixFmt = if ($TenBit) { 'yuv420p10le' } else { 'yuv420p' }
 
-    # MKV/MTS a veces no guardan el bitrate por pista: se calcula desde el total
-    if (-not $v) {
-        $total = Get-ProbeNumber $p @('-show_entries', 'format=bit_rate')
-        if (-not $total) {
-            $dur = Get-VideoDuration $p
-            if ($dur) { $total = $File.Length * 8 / $dur }
-        }
-        if ($total) {
-            $audioGuess = if ($a) { $a } else { 128000 }
-            $v = [Math]::Max($total - $audioGuess, 100000)
-        }
+    $inArgs    = @('-hide_banner', '-loglevel', 'error', '-stats', '-y', '-i', $InFile)
+    $videoArgs = @('-c:v', 'libx265', '-preset', $Preset, '-pix_fmt', $pixFmt)
+    $outArgs   = @('-map', '0:v:0', '-map', '0:a?',
+                   '-map_metadata', '0',
+                   '-movflags', '+use_metadata_tags+faststart')
+    $tailArgs  = @('-tag:v', 'hvc1',
+                   '-c:a', 'libopus', '-b:a', "${AKbps}k", '-ac', '2',
+                   $OutFile)
+
+    if ($VKbps -le 0) {
+        $a = $inArgs + $outArgs + $videoArgs +
+             @('-crf', "$Crf", '-x265-params', 'log-level=error') + $tailArgs
+        & ffmpeg @a
+        return ($LASTEXITCODE -eq 0)
     }
 
-    [pscustomobject]@{
-        VideoKbps = if ($v) { [int][Math]::Round($v / 1000) } else { $null }
-        AudioKbps = if ($a) { [int][Math]::Round($a / 1000) } else { $null }
+    # 2 pasadas. El archivo de estadísticas va en TEMP con un nombre sin rutas,
+    # porque x265-params usa ':' como separador y rompería con "C:\..."
+    $stats = "x265_$([guid]::NewGuid().ToString('N')).log"
+    Push-Location -LiteralPath $env:TEMP
+    try {
+        Write-Host "  Pasada 1 de 2 (análisis)..." -ForegroundColor DarkCyan
+        $p1 = $inArgs + @('-map', '0:v:0') + $videoArgs +
+              @('-b:v', "${VKbps}k", '-x265-params', "pass=1:stats=${stats}:log-level=error",
+                '-an', '-f', 'null', '-')
+        & ffmpeg @p1
+        if ($LASTEXITCODE -ne 0) { return $false }
+
+        Write-Host "  Pasada 2 de 2 (codificación)..." -ForegroundColor DarkCyan
+        $p2 = $inArgs + $outArgs + $videoArgs +
+              @('-b:v', "${VKbps}k", '-x265-params', "pass=2:stats=${stats}:log-level=error") + $tailArgs
+        & ffmpeg @p2
+        return ($LASTEXITCODE -eq 0)
     }
-}
-
-function Invoke-Encode([string]$InFile, [string]$OutFile, [bool]$FullGpu, [int]$VKbps, [int]$AKbps) {
-    $maxRate = [int]($VKbps * 1.5)
-    $bufSize = $VKbps * 2
-
-    $a = @('-hide_banner', '-loglevel', 'error', '-stats', '-y')
-
-    if ($FullGpu) {
-        # Decodificación en la GPU y los cuadros se quedan en la VRAM (más rápido)
-        $a += '-hwaccel', 'cuda', '-hwaccel_output_format', 'cuda'
+    finally {
+        Remove-Item -Path (Join-Path $env:TEMP "$stats*") -ErrorAction SilentlyContinue
+        Pop-Location
     }
-
-    $a += '-i', $InFile,
-          '-map', '0:v:0', '-map', '0:a?',
-          '-map_metadata', '0',
-          '-movflags', '+use_metadata_tags+faststart'
-
-    # La GTX 950 (Maxwell) solo codifica HEVC de 8 bits: se fuerza 4:2:0 de 8 bits
-    if ($FullGpu) { $a += '-vf', 'scale_cuda=format=nv12' }
-    else          { $a += '-pix_fmt', 'yuv420p' }
-
-    $a += '-c:v', 'hevc_nvenc', '-preset', $Preset, '-tune', 'hq', '-rc', 'vbr',
-          '-b:v', "${VKbps}k", '-maxrate', "${maxRate}k", '-bufsize', "${bufSize}k",
-          '-tag:v', 'hvc1',
-          '-c:a', 'libopus', '-b:a', "${AKbps}k", '-ac', '2',
-          $OutFile
-
-    & ffmpeg @a
-    return ($LASTEXITCODE -eq 0)
 }
 
 # --- Proceso principal --------------------------------------------------------
@@ -139,8 +143,9 @@ $files = @(Get-ChildItem -LiteralPath $Path -Recurse -File |
         $_.BaseName -notmatch '_h265(\.partial)?$'
     })
 
-$ok = 0; $skipped = 0; $failed = 0
+$ok = 0; $skipped = 0; $failed = 0; $noGain = 0
 $bytesBefore = 0L; $bytesAfter = 0L
+$totalTimer = [Diagnostics.Stopwatch]::StartNew()
 
 foreach ($f in $files) {
     $finalName   = Join-Path $f.DirectoryName "$($f.BaseName)_h265.mp4"
@@ -154,23 +159,17 @@ foreach ($f in $files) {
 
     Write-Host "`nProcesando: $($f.FullName)" -ForegroundColor Cyan
 
-    # Bitrates para este archivo: el fijado por consola o el del original
-    $src = $null
-    if (-not ($fixedVideo -and $fixedAudio)) { $src = Get-SourceBitrates $f }
-
-    $vk = if ($fixedVideo) { $VideoKbps } elseif ($src.VideoKbps) { $src.VideoKbps } else { 1300 }
-    $ak = if ($fixedAudio) { $AudioKbps } elseif ($src.AudioKbps) { $src.AudioKbps } else { 96 }
-    $vk = [Math]::Min([Math]::Max($vk, 100), 100000)
+    $vk = if ($fixedVideo) { $VideoKbps } else { 0 }
+    $ak = if ($fixedAudio) { $AudioKbps } else { Get-SourceAudioKbps $f.FullName }
+    if (-not $ak) { $ak = 96 }
     $ak = [Math]::Min([Math]::Max($ak, 6), 510)   # límite de Opus estéreo
 
-    Write-Host "  Video: $vk kbps | Audio: $ak kbps" -ForegroundColor DarkCyan
+    $vInfo = if ($vk -gt 0) { "$vk kbps" } else { "CRF $Crf" }
+    Write-Host "  Video: $vInfo | Audio: $ak kbps" -ForegroundColor DarkCyan
 
-    # 1) Todo en la GPU; 2) si falla, decodificación por CPU + codificación NVENC
-    $success = Invoke-Encode $f.FullName $partialName $true $vk $ak
-    if (-not $success) {
-        Write-Host "  Falló la decodificación por GPU, reintentando con decodificación por CPU..." -ForegroundColor DarkYellow
-        $success = Invoke-Encode $f.FullName $partialName $false $vk $ak
-    }
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    $success = Invoke-Encode $f.FullName $partialName $vk $ak
+    $timer.Stop()
 
     if (-not $success -or -not (Test-Path -LiteralPath $partialName)) {
         Write-Host "  ERROR al convertir $($f.Name). Se conserva el original." -ForegroundColor Red
@@ -192,16 +191,42 @@ foreach ($f in $files) {
         }
     }
 
-    Rename-Item -LiteralPath $partialName -NewName (Split-Path $finalName -Leaf)
+    # Al terminar ffmpeg, el antivirus, el indexador o el Explorador (miniaturas) pueden
+    # tener el archivo abierto unos segundos: se reintenta el renombrado antes de rendirse.
+    $renamed = $false
+    for ($i = 1; $i -le 10 -and -not $renamed; $i++) {
+        try {
+            Rename-Item -LiteralPath $partialName -NewName (Split-Path $finalName -Leaf) -ErrorAction Stop
+            $renamed = $true
+        } catch {
+            if ($i -eq 10) { Write-Host "  $($_.Exception.Message)" -ForegroundColor Red }
+            else { Start-Sleep -Seconds 2 }
+        }
+    }
+
+    if (-not $renamed -or -not (Test-Path -LiteralPath $finalName)) {
+        Write-Host "  ERROR: no se pudo renombrar '$(Split-Path $partialName -Leaf)'. Se conservan ambos archivos; renómbralo a mano." -ForegroundColor Red
+        $failed++
+        continue
+    }
 
     $out = Get-Item -LiteralPath $finalName
     $out.CreationTime  = $f.CreationTime
     $out.LastWriteTime = $f.LastWriteTime
 
+    $elapsed = '{0:hh\:mm\:ss}' -f $timer.Elapsed
+
+    # Si no hubo ahorro, se conservan los dos archivos para que decidas tú
+    if ($out.Length -ge $f.Length) {
+        Write-Host ("  AVISO: el nuevo no es más chico ({0:N1} MB -> {1:N1} MB, {2}). Se conservan ambos; prueba un -Crf más alto." -f ($f.Length / 1MB), ($out.Length / 1MB), $elapsed) -ForegroundColor Yellow
+        $noGain++
+        continue
+    }
+
     $bytesBefore += $f.Length
     $bytesAfter  += $out.Length
-    $pct = if ($f.Length -gt 0) { 100 - ($out.Length / $f.Length * 100) } else { 0 }
-    Write-Host ("  OK: {0:N1} MB -> {1:N1} MB ({2:N0}% menos)" -f ($f.Length / 1MB), ($out.Length / 1MB), $pct) -ForegroundColor Green
+    $pct = 100 - ($out.Length / $f.Length * 100)
+    Write-Host ("  OK: {0:N1} MB -> {1:N1} MB ({2:N0}% menos) en {3}" -f ($f.Length / 1MB), ($out.Length / 1MB), $pct, $elapsed) -ForegroundColor Green
 
     if (-not $KeepOriginal) {
         Remove-Item -LiteralPath $f.FullName -Force
@@ -210,8 +235,9 @@ foreach ($f in $files) {
     $ok++
 }
 
+$totalTimer.Stop()
 Write-Host "`n¡Conversión masiva de videos completada!" -ForegroundColor Green
-Write-Host "Convertidos: $ok | Saltados: $skipped | Con error: $failed"
+Write-Host ("Convertidos: $ok | Sin ahorro: $noGain | Saltados: $skipped | Con error: $failed | Tiempo total: {0:hh\:mm\:ss}" -f $totalTimer.Elapsed)
 if ($bytesBefore -gt 0) {
     Write-Host ("Espacio: {0:N2} GB -> {1:N2} GB (ahorro {2:N2} GB)" -f ($bytesBefore / 1GB), ($bytesAfter / 1GB), (($bytesBefore - $bytesAfter) / 1GB)) -ForegroundColor Green
 }
